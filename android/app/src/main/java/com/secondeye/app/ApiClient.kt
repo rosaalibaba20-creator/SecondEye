@@ -46,5 +46,6 @@ class ApiClient {
         return request("analyses/$analysisId/messages", body)
     }
     @Synchronized fun guide(analysisId: String): JSONObject = request("analyses/$analysisId/guide")
+    @Synchronized fun sources(): JSONObject = request("sources")
     class ApiError(val code: Int): RuntimeException("HTTP $code")
 }

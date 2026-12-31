@@ -2,6 +2,8 @@ package com.secondeye.app
 
 import android.Manifest
 import android.app.Application
+import android.content.Intent
+import org.json.JSONArray
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -76,6 +78,81 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
     var guideNotice by mutableStateOf(""); private set
     var guideIndex by mutableStateOf(0); private set
     var guideFinished by mutableStateOf(false); private set
+    private val dao = HistoryDb.get(app).history()
+    var historyRows by mutableStateOf<List<SavedAnalysis>>(emptyList()); private set
+    var historyBusy by mutableStateOf(false); private set
+    var localOnly by mutableStateOf(false); private set
+    var helpful by mutableStateOf<Boolean?>(null); private set
+    var sourceLinks by mutableStateOf<List<Pair<String,String>>>(emptyList()); private set
+    private var savedAt = 0L
+
+    private suspend fun saveCurrent() {
+        if (analysisId.isBlank()) return
+        val blocked = risk !in listOf("low", "unknown")
+        val row = SavedAnalysis(analysisId, result, isMock, risk, savedAt,
+            JSONArray(if (blocked) emptyList<String>() else guideSteps).toString(), guideNotice,
+            if (blocked) 0 else guideIndex, !blocked && guideFinished, helpful)
+        try { dao.save(row) } catch (e: Exception) {
+            if (blocked) runCatching { dao.delete(row.id) }
+            error = "ذخیره محلی انجام نشد. برای حفظ پیشرفت دوباره تلاش کن."
+        }
+    }
+    fun openHistory() {
+        if (historyBusy || chatBusy || guideBusy) return
+        historyBusy = true; error = null
+        viewModelScope.launch {
+            try { historyRows = dao.list(); page = "history" }
+            catch (e: Exception) { error = "خواندن تاریخچه ناموفق بود." }
+            finally { historyBusy = false }
+        }
+    }
+    fun restore(row: SavedAnalysis) {
+        if (historyBusy) return
+        analysisId = row.id; result = row.summary; isMock = row.isMock; risk = row.risk
+        savedAt = row.savedAt; helpful = row.helpful; localOnly = true
+        nextSteps = emptyList(); turns = emptyList(); question = ""; questionKey = ""
+        guideSteps = runCatching { row.steps() }.getOrDefault(emptyList())
+        guideNotice = row.guideNotice
+        guideIndex = row.guideIndex.coerceIn(0, guideSteps.lastIndex.coerceAtLeast(0))
+        guideFinished = guideSteps.isNotEmpty() && row.guideFinished
+        error = null; page = "result"
+    }
+    fun removeHistory(id: String?) {
+        if (historyBusy) return
+        historyBusy = true; error = null
+        viewModelScope.launch {
+            try { if (id == null) dao.deleteAll() else dao.delete(id); historyRows = dao.list() }
+            catch (e: Exception) { error = "حذف تاریخچه ناموفق بود." }
+            finally { historyBusy = false }
+        }
+    }
+    fun rate(value: Boolean) {
+        if (historyBusy || analysisId.isBlank()) return
+        historyBusy = true; error = null
+        viewModelScope.launch {
+            val previous = helpful
+            try {
+                helpful = value
+                saveCurrent()
+                if (error != null) helpful = previous
+            } finally { historyBusy = false }
+        }
+    }
+    fun openSources() {
+        if (historyBusy || chatBusy || guideBusy) return
+        historyBusy = true; error = null
+        viewModelScope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) { api.sources() }.getJSONArray("portals")
+                sourceLinks = List(data.length()) { i ->
+                    val entry = data.getJSONObject(i)
+                    entry.getString("brand") to entry.getString("url")
+                }
+                page = "sources"
+            } catch (e: Exception) { error = "دسترسی به فهرست منابع برقرار نشد." }
+            finally { historyBusy = false }
+        }
+    }
     private var questionKey = ""
     private val api = ApiClient()
     fun editQuestion(value: String) {
@@ -85,7 +162,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun ask() {
         val text = question.trim()
-        if (text.isEmpty() || chatBusy || guideBusy || analysisId.isEmpty() || turns.size >= 20) return
+        if (text.isEmpty() || chatBusy || guideBusy || historyBusy || localOnly || analysisId.isEmpty() || turns.size >= 20) return
         if (questionKey.isEmpty()) questionKey = UUID.randomUUID().toString()
         val id = analysisId
         chatBusy = true; error = null
@@ -95,8 +172,9 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                 if (analysisId == id) {
                     risk = reply.getString("risk")
                     turns = turns + (text to reply.getString("answer"))
-                    if (risk == "high" || risk == "emergency") { nextSteps = emptyList(); guideSteps = emptyList(); guideFinished = false }
+                    if (risk == "high" || risk == "emergency") { nextSteps = emptyList(); guideSteps = emptyList(); guideFinished = false; guideIndex = 0 }
                     question = ""; questionKey = ""
+                    saveCurrent()
                 }
             } catch (e: Exception) {
                 error = "ارسال پرسش ناموفق بود. دوباره تلاش کن."
@@ -104,7 +182,8 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun openGuide() {
-        if (analysisId.isEmpty() || guideBusy || chatBusy) return
+        if (analysisId.isEmpty() || guideBusy || chatBusy || historyBusy || risk !in listOf("low","unknown")) return
+        if (localOnly) { if (guideSteps.isNotEmpty()) page = "guide"; return }
         val id = analysisId
         guideBusy = true; error = null
         viewModelScope.launch {
@@ -116,24 +195,33 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                     val updated = List(rows.length()) { rows.getJSONObject(it).getString("text") }
                     if (guideSteps != updated) { guideIndex = 0; guideFinished = false }
                     guideSteps = updated
+                    saveCurrent()
                     page = "guide"
                 }
             } catch (e: Exception) { error = "دریافت آموزش ناموفق بود. دوباره تلاش کن." }
             finally { guideBusy = false }
         }
     }
-    fun nextGuide() {
-        if (guideIndex < guideSteps.lastIndex) guideIndex++ else if (guideSteps.isNotEmpty()) guideFinished = true
+    private fun updateProgress(change: () -> Unit) {
+        if (historyBusy || guideSteps.isEmpty()) return
+        historyBusy = true; error = null
+        viewModelScope.launch {
+            try { change(); saveCurrent() } finally { historyBusy = false }
+        }
     }
-    fun previousGuide() { if (guideFinished) guideFinished = false else if (guideIndex > 0) guideIndex-- }
+    fun nextGuide() = updateProgress {
+        if (guideIndex < guideSteps.lastIndex) guideIndex++ else guideFinished = true
+    }
+    fun previousGuide() = updateProgress { if (guideFinished) guideFinished = false else if (guideIndex > 0) guideIndex-- }
     private var key = ""
     fun go(next: String) {
-        if (chatBusy || guideBusy) return
+        if (chatBusy || guideBusy || historyBusy) return
         error = null; page = next
         if (next == "home") {
             photo = null; result = ""; nextSteps = emptyList(); isMock = true
             analysisId = ""; risk = "unknown"; turns = emptyList(); question = ""; questionKey = ""
             guideSteps = emptyList(); guideNotice = ""; guideIndex = 0; guideFinished = false
+            localOnly = false; helpful = null; savedAt = 0L
         }
     }
     fun report(message: String) { error = message }
@@ -161,6 +249,8 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                 val array = r.optJSONArray("safe_next_steps")
                 nextSteps = if (array == null) emptyList() else List(array.length()) { array.getString(it) }
                 result = r.getJSONObject("device").getString("display_name") + "\n\n" + r.getString("summary") + "\n\n" + r.getJSONObject("safety").getString("message")
+                savedAt = System.currentTimeMillis(); localOnly = false; helpful = null
+                saveCurrent()
                 page = "result"; photo = null
             } catch (e: Exception) { page = "preview"; error = "ارتباط یا پردازش ناموفق بود. سرور محلی و آدرس را بررسی کن و دوباره تلاش کن." }
         }
@@ -177,7 +267,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) vm.go("camera")
         else permission.launch(Manifest.permission.CAMERA)
     }
-    BackHandler(enabled = vm.page != "home" && vm.page != "intro") { if (vm.page != "busy") vm.go(if (vm.page == "chat" || vm.page == "guide") "result" else "home") }
+    BackHandler(enabled = vm.page != "home" && vm.page != "intro") { if (vm.page != "busy") vm.go(if (vm.page in listOf("chat","guide","sources")) "result" else "home") }
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -192,7 +282,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                     when (vm.page) {
                         "intro" -> {
                             Spacer(Modifier.height(48.dp)); Text("هر چیزی را که نمی‌شناسی، نشان بده.", style = MaterialTheme.typography.headlineMedium)
-                            Text("نسخه آزمایشی ۰.۳.۰ — دستیار و آموزش تعاملی")
+                            Text("نسخه آزمایشی ۰.۴.۰ — تاریخچه و منابع")
                             MainButton("شروع", { vm.go("home") })
                         }
                         "home" -> {
@@ -200,7 +290,8 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                             Text("از یک وسیله عکس بگیر یا تصویر را از گالری انتخاب کن.")
                             MainButton("باز کردن دوربین", openCamera)
                             OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.fillMaxWidth()) { Text("انتخاب از گالری") }
-                            Text("حالت آزمایشی: فقط از تصاویر غیرحساس استفاده کن. نتیجه ممکن است نمونه یا تحلیل تأییدنشده باشد.")
+                            OutlinedButton(onClick = vm::openHistory, enabled = !vm.historyBusy, modifier = Modifier.fillMaxWidth()) { Text("تاریخچه دستگاه‌ها") }
+                            Text("حالت آزمایشی: فقط از تصاویر غیرحساس استفاده کن. نتیجه متنی به صورت محلی ذخیره می‌شود و می‌توان آن را حذف کرد.")
                         }
                         "preview" -> {
                             Text("آیا تصویر واضح است؟", style = MaterialTheme.typography.headlineSmall)
@@ -224,10 +315,32 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                                 Text("راهنمای عملی مسدود است؛ اگر خطر فوری وجود دارد از محل خطر دور شوید و با خدمات اضطراری تماس بگیرید.", color = MaterialTheme.colorScheme.error)
                             }
                             ResultAudio(vm.result + "\n" + vm.nextSteps.joinToString("\n"))
-                            MainButton("پرسش از دستیار", { vm.go("chat") })
-                            if (vm.guideBusy) CircularProgressIndicator()
-                            else if (vm.risk != "high" && vm.risk != "emergency") MainButton("آموزش تعاملی", vm::openGuide)
+                            if (vm.localOnly) Text("نسخه ذخیره‌شده آفلاین؛ برای گفت‌وگوی جدید دوباره عکس بگیر.")
+                            else MainButton("پرسش از دستیار", { vm.go("chat") })
+                            if (vm.guideBusy || vm.historyBusy) CircularProgressIndicator()
+                            else if (vm.risk in listOf("low","unknown") && (!vm.localOnly || vm.guideSteps.isNotEmpty())) MainButton(if (vm.guideSteps.isEmpty()) "آموزش تعاملی" else "ادامه آموزش", vm::openGuide)
+                            if (vm.risk in listOf("low","unknown")) OutlinedButton(onClick = vm::openSources, enabled = !vm.historyBusy && !vm.guideBusy) { Text("منابع رسمی سازندگان") }
+                            Text("آیا نتیجه مفید بود؟ (فقط ذخیره روی گوشی)")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { vm.rate(true) }, enabled = !vm.historyBusy && !vm.guideBusy) { Text(if (vm.helpful == true) "✓ مفید بود" else "مفید بود") }
+                                OutlinedButton(onClick = { vm.rate(false) }, enabled = !vm.historyBusy && !vm.guideBusy) { Text(if (vm.helpful == false) "✓ مفید نبود" else "مفید نبود") }
+                            }
                             OutlinedButton(onClick = { vm.go("home") }, enabled = !vm.guideBusy, modifier = Modifier.fillMaxWidth()) { Text("بازگشت به خانه") }
+                        }
+                        "history" -> HistoryScreen(vm)
+                        "sources" -> {
+                            Text("منابع رسمی سازندگان", style = MaterialTheme.typography.headlineSmall)
+                            Text("پیوندهای عمومی بازار آمریکا؛ مدل و دفترچه اختصاصی دستگاه هنوز تأیید نشده است.")
+                            vm.sourceLinks.forEach { (brand, url) ->
+                                OutlinedButton(onClick = {
+                                    val uri = Uri.parse(url)
+                                    val allowed = setOf("www.bosch-home.com", "www.lg.com", "www.samsung.com")
+                                    if (uri.scheme == "https" && uri.host in allowed && uri.userInfo == null && uri.port in listOf(-1,443)) {
+                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }.onFailure { vm.report("مرورگر در دسترس نیست.") }
+                                    } else vm.report("نشانی منبع معتبر نیست.")
+                                }, modifier = Modifier.fillMaxWidth()) { Text(brand + " — پشتیبانی رسمی") }
+                            }
+                            OutlinedButton(onClick = { vm.go("result") }) { Text("بازگشت") }
                         }
                         "chat" -> {
                             Text("دستیار دستگاه", style = MaterialTheme.typography.headlineSmall)
@@ -270,7 +383,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                                 Card(Modifier.fillMaxWidth()) { Text(vm.guideSteps[vm.guideIndex], Modifier.padding(20.dp), style = MaterialTheme.typography.titleMedium) }
                                 key(vm.guideIndex) { ResultAudio(vm.guideSteps[vm.guideIndex]) }
                                 MainButton(if (vm.guideIndex == vm.guideSteps.lastIndex) "پایان مرور" else "مرحله بعد", vm::nextGuide)
-                                OutlinedButton(onClick = vm::previousGuide, enabled = vm.guideIndex > 0) { Text("مرحله قبل") }
+                                OutlinedButton(onClick = vm::previousGuide, enabled = vm.guideIndex > 0 && !vm.historyBusy) { Text("مرحله قبل") }
                             }
                             if (!vm.guideFinished) OutlinedButton(onClick = { vm.go("result") }) { Text("بازگشت به نتیجه") }
                         }
@@ -345,4 +458,39 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         OutlinedButton(onClick = { engine?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "second-eye-result") }) { Text("خواندن راهنما") }
         OutlinedButton(onClick = { engine?.stop() }) { Text("توقف صدا") }
     } else Text("اگر صدای فارسی روی دستگاه موجود نباشد، از متن راهنما استفاده کن.")
+}
+
+@Composable private fun HistoryScreen(vm: EyeViewModel) {
+    var confirm by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    Text("تاریخچه دستگاه‌ها", style = MaterialTheme.typography.headlineSmall)
+    Text("فقط نتیجه متنی، پیشرفت و بازخورد در گوشی ذخیره می‌شود. حذف اینجا به سرور ارسال نمی‌شود.")
+    if (vm.historyBusy) CircularProgressIndicator()
+    if (vm.historyRows.isEmpty()) Text("هنوز سابقه‌ای وجود ندارد.")
+    vm.historyRows.forEach { row ->
+        key(row.id) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(row.summary.lineSequence().firstOrNull().orEmpty(), style = MaterialTheme.typography.titleMedium)
+                    Text(if (row.isMock) "نمونه آزمایشی" else "شناسایی احتمالی")
+                    Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(row.savedAt)), style = MaterialTheme.typography.bodySmall)
+                    if (row.risk in listOf("high","emergency")) Text("راهنما مسدود است", color = MaterialTheme.colorScheme.error)
+                    else if (row.guideFinished) Text("آموزش مرور شده است")
+                    else if (row.guideJson != "[]") Text("مرحله ذخیره‌شده: " + (row.guideIndex + 1))
+                    if (row.helpful != null) Text(if (row.helpful) "بازخورد: مفید بود" else "بازخورد: مفید نبود")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.restore(row) }, enabled = !vm.historyBusy) { Text("مشاهده") }
+                        OutlinedButton(onClick = { selected = row.id; confirm = true }, enabled = !vm.historyBusy) { Text("حذف") }
+                    }
+                }
+            }
+        }
+    }
+    if (vm.historyRows.isNotEmpty()) OutlinedButton(onClick = { selected = null; confirm = true }, enabled = !vm.historyBusy) { Text("حذف همه سوابق محلی") }
+    OutlinedButton(onClick = { vm.go("home") }, enabled = !vm.historyBusy) { Text("بازگشت به خانه") }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+        title = { Text("حذف سابقه محلی؟") },
+        text = { Text("این عمل قابل بازگشت نیست و فقط اطلاعات روی همین گوشی را حذف می‌کند.") },
+        confirmButton = { TextButton(onClick = { confirm = false; vm.removeHistory(selected) }) { Text("حذف") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("انصراف") } })
 }

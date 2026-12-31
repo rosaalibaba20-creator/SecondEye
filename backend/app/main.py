@@ -9,11 +9,11 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from starlette.concurrency import run_in_threadpool
-from . import vision, assistant
+from . import vision, assistant, sources
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PIXELS = 20_000_000
-app = FastAPI(title="Second Eye Alpha (local only)", version="0.3.0")
+app = FastAPI(title="Second Eye Alpha (local only)", version="0.4.0")
 lock = RLock()
 users = {}
 sessions = {}
@@ -44,7 +44,7 @@ def owner(auth):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status": "ok", "provider": vision.provider(), "version": "0.3.0"}
+    return {"status": "ok", "provider": vision.provider(), "version": "0.4.0"}
 
 @app.post("/api/v1/auth/guest", response_model=Guest, status_code=201)
 def guest():
@@ -201,3 +201,9 @@ def get_guide(analysis_id: UUID, authorization: str = Header(default="")):
     with lock:
         result,ctx=owned_context(analysis_id,authorization)
         return assistant.guide(result,ctx["locale"],ctx["risk"])
+
+@app.get("/api/v1/sources")
+def manufacturer_sources(brand: str = "", model: str = "", region: str = "US"):
+    if len(brand)>80 or len(model)>100 or len(region)>8:
+        fail(422,"INVALID_SOURCE_QUERY")
+    return sources.lookup(brand,model,region)
