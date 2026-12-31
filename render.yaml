@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: secondeye-alpha
+    runtime: docker
+    plan: free
+    region: virginia
+    branch: main
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: sh -c 'exec uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --workers 1 --proxy-headers --forwarded-allow-ips "*" --limit-concurrency 10 --no-access-log'
+    healthCheckPath: /api/v1/health
+    autoDeployTrigger: off
+    envVars:
+      - key: APP_ENV
+        value: staging
+      - key: DEPLOY_TARGET
+        value: render
+      - key: AI_PROVIDER
+        value: mock
+      - key: DATABASE_URL
+        sync: false
+      - key: ALPHA_INVITE_CODE
+        generateValue: true

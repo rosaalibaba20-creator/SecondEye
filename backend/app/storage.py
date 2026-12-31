@@ -10,6 +10,13 @@ from threading import RLock, local
 
 from fastapi import HTTPException
 
+def connect(dsn):
+    import psycopg
+    options={"connect_timeout":10}
+    if os.getenv("DEPLOY_TARGET")=="render":
+        options.update(sslmode="verify-full",sslrootcert="/etc/ssl/certs/ca-certificates.crt",channel_binding="require")
+    return psycopg.connect(dsn,**options)
+
 class State:
     def __init__(self, maps):
         self.maps = maps
@@ -28,7 +35,7 @@ class State:
             old = {k:copy.deepcopy(v) for k,v in self.maps.items()}
             pending = None
             try:
-                with psycopg.connect(dsn, connect_timeout=5) as conn:
+                with connect(dsn) as conn:
                     conn.execute("CREATE TABLE IF NOT EXISTS alpha_state (id INTEGER PRIMARY KEY CHECK (id=1), payload JSONB NOT NULL)")
                     conn.execute("INSERT INTO alpha_state VALUES (1, '{}') ON CONFLICT DO NOTHING")
                     payload = conn.execute("SELECT payload FROM alpha_state WHERE id=1 FOR UPDATE").fetchone()[0]
@@ -55,7 +62,7 @@ class State:
 
 def reserve_ai(dsn, day, daily, monthly):
     import psycopg
-    with psycopg.connect(dsn, connect_timeout=5) as conn:
+    with connect(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(22505001)")
         conn.execute("CREATE TABLE IF NOT EXISTS ai_calls (day TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK(n>=0))")
         used=conn.execute("SELECT COALESCE(SUM(n),0) FROM ai_calls WHERE day=%s",(day,)).fetchone()[0]

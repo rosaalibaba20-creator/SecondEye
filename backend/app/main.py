@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from starlette.concurrency import run_in_threadpool
 from . import vision, assistant, sources
 from .storage import State
+from .body_limit import BodyLimit
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PIXELS = 20_000_000
@@ -38,6 +39,13 @@ def check_config():
         raise RuntimeError("Unsupported APP_ENV")
     if staging() and (not os.getenv("DATABASE_URL") or len(os.getenv("ALPHA_INVITE_CODE","")) < 32):
         raise RuntimeError("Staging requires database and strong invite code")
+    if os.getenv("DEPLOY_TARGET")=="render":
+        if not staging() or vision.provider()!="mock":
+            raise RuntimeError("Hosted Alpha must use closed staging and mock AI")
+        from urllib.parse import urlsplit
+        dsn=urlsplit(os.environ["DATABASE_URL"])
+        if dsn.scheme not in ("postgresql","postgres") or not dsn.hostname:
+            raise RuntimeError("Invalid database configuration")
     if vision.provider() not in ("mock","openai"):
         raise RuntimeError("Invalid AI provider")
     if vision.provider()=="openai" and (not os.getenv("OPENAI_API_KEY") or not os.getenv("AI_MODEL")):
@@ -50,7 +58,7 @@ async def lifespan(app):
         pass
     yield
 
-app = FastAPI(title="Second Eye Alpha", version="0.5.0", lifespan=lifespan,
+app = FastAPI(title="Second Eye Alpha", version="0.5.1", lifespan=lifespan,
               docs_url=None if staging() else "/docs",
               redoc_url=None if staging() else "/redoc",
               openapi_url=None if staging() else "/openapi.json")
@@ -58,7 +66,7 @@ app = FastAPI(title="Second Eye Alpha", version="0.5.0", lifespan=lifespan,
 @app.middleware("http")
 async def guard(request: Request, call_next):
     from starlette.responses import JSONResponse
-    if staging() and request.url.scheme != "https":
+    if staging() and request.url.scheme != "https" and not (os.getenv("DEPLOY_TARGET")=="render" and request.method=="GET" and request.url.path=="/api/v1/health"):
         return JSONResponse({"detail":{"code":"HTTPS_REQUIRED"}},status_code=400)
     size=request.headers.get("content-length")
     if size is not None:
@@ -71,6 +79,8 @@ async def guard(request: Request, call_next):
     response.headers["Cache-Control"]="no-store"
     response.headers["X-Content-Type-Options"]="nosniff"
     return response
+
+app.add_middleware(BodyLimit)
 
 def digest(token):
     return sha256(token.encode()).hexdigest()
@@ -114,7 +124,7 @@ def owner(auth):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status": "ok", "provider": vision.provider(), "version": "0.5.0"}
+    return {"status": "ok", "provider": vision.provider(), "version": "0.5.1"}
 
 @app.post("/api/v1/auth/guest", response_model=Guest, status_code=201)
 def guest(x_alpha_invite: str = Header(default="")):

@@ -10,7 +10,7 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 class ApiClient {
-    private val client = OkHttpClient.Builder().callTimeout(45, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
+    private val client = OkHttpClient.Builder().readTimeout(90, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
     private var baseUrl = BuildConfig.BASE_URL.also { require(it.startsWith("https://") || (BuildConfig.DEBUG && (it.startsWith("http://127.0.0.1:") || it.startsWith("http://10.0.2.2:")))) }
     private var invite = ""
     @Synchronized fun configure(url: String, code: String) {

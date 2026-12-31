@@ -41,6 +41,23 @@ jobs:
           cache-dependency-path: backend/requirements*.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pytest -q --junitxml=pytest-results.xml
+      - name: HTTPS network smoke with disposable PostgreSQL
+        env:
+          APP_ENV: staging
+          AI_PROVIDER: mock
+          DATABASE_URL: postgresql://ci:ci-only-password@127.0.0.1:5432/second_eye_test
+          ALPHA_INVITE_CODE: ci-invite-only-not-for-production-0123456789
+          SECOND_EYE_BASE_URL: https://localhost:8443/api/v1/
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" -keyout /tmp/se-test-key.pem -out /tmp/se-test-cert.pem
+          python -m uvicorn app.main:app --host 127.0.0.1 --port 8443 --ssl-keyfile /tmp/se-test-key.pem --ssl-certfile /tmp/se-test-cert.pem --no-access-log >/tmp/se-https.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            if curl --silent --fail --cacert /tmp/se-test-cert.pem https://localhost:8443/api/v1/health >/dev/null; then break; fi
+            sleep 1
+          done
+          SMOKE_TEST_CA=/tmp/se-test-cert.pem python smoke_https.py
       - name: Validate staging compose
         working-directory: .
         env:
