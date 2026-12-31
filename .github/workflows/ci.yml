@@ -1,0 +1,66 @@
+name: Second Eye Alpha CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      usb_phone:
+        description: Build for USB-connected phone (adb reverse)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q --junitxml=pytest-results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-test-results
+          path: backend/pytest-results.xml
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build and verify Android
+        env:
+          USB_PHONE: ${{ inputs.usb_phone }}
+        run: |
+          if [ "$USB_PHONE" = "true" ]; then
+            gradle --no-daemon -PsecondEyeBaseUrl=http://127.0.0.1:8000/api/v1/ assembleDebug testDebugUnitTest lintDebug
+          else
+            gradle --no-daemon assembleDebug testDebugUnitTest lintDebug
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SecondEye-Alpha-debug-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
