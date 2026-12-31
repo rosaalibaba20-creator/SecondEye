@@ -66,9 +66,76 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
     var result by mutableStateOf(""); private set
     var isMock by mutableStateOf(true); private set
     var nextSteps by mutableStateOf<List<String>>(emptyList()); private set
+    var analysisId by mutableStateOf(""); private set
+    var risk by mutableStateOf("unknown"); private set
+    var turns by mutableStateOf<List<Pair<String,String>>>(emptyList()); private set
+    var question by mutableStateOf(""); private set
+    var chatBusy by mutableStateOf(false); private set
+    var guideBusy by mutableStateOf(false); private set
+    var guideSteps by mutableStateOf<List<String>>(emptyList()); private set
+    var guideNotice by mutableStateOf(""); private set
+    var guideIndex by mutableStateOf(0); private set
+    var guideFinished by mutableStateOf(false); private set
+    private var questionKey = ""
     private val api = ApiClient()
+    fun editQuestion(value: String) {
+        if (!chatBusy && value.length <= 500 && question != value) {
+            question = value; questionKey = UUID.randomUUID().toString()
+        }
+    }
+    fun ask() {
+        val text = question.trim()
+        if (text.isEmpty() || chatBusy || guideBusy || analysisId.isEmpty() || turns.size >= 20) return
+        if (questionKey.isEmpty()) questionKey = UUID.randomUUID().toString()
+        val id = analysisId
+        chatBusy = true; error = null
+        viewModelScope.launch {
+            try {
+                val reply = withContext(Dispatchers.IO) { api.ask(id, text, questionKey) }
+                if (analysisId == id) {
+                    risk = reply.getString("risk")
+                    turns = turns + (text to reply.getString("answer"))
+                    if (risk == "high" || risk == "emergency") { nextSteps = emptyList(); guideSteps = emptyList(); guideFinished = false }
+                    question = ""; questionKey = ""
+                }
+            } catch (e: Exception) {
+                error = "ارسال پرسش ناموفق بود. دوباره تلاش کن."
+            } finally { chatBusy = false }
+        }
+    }
+    fun openGuide() {
+        if (analysisId.isEmpty() || guideBusy || chatBusy) return
+        val id = analysisId
+        guideBusy = true; error = null
+        viewModelScope.launch {
+            try {
+                val reply = withContext(Dispatchers.IO) { api.guide(id) }
+                if (analysisId == id) {
+                    guideNotice = reply.getString("message")
+                    val rows = reply.getJSONArray("steps")
+                    val updated = List(rows.length()) { rows.getJSONObject(it).getString("text") }
+                    if (guideSteps != updated) { guideIndex = 0; guideFinished = false }
+                    guideSteps = updated
+                    page = "guide"
+                }
+            } catch (e: Exception) { error = "دریافت آموزش ناموفق بود. دوباره تلاش کن." }
+            finally { guideBusy = false }
+        }
+    }
+    fun nextGuide() {
+        if (guideIndex < guideSteps.lastIndex) guideIndex++ else if (guideSteps.isNotEmpty()) guideFinished = true
+    }
+    fun previousGuide() { if (guideFinished) guideFinished = false else if (guideIndex > 0) guideIndex-- }
     private var key = ""
-    fun go(next: String) { error = null; page = next; if (next == "home") { photo = null; result = ""; nextSteps = emptyList(); isMock = true } }
+    fun go(next: String) {
+        if (chatBusy || guideBusy) return
+        error = null; page = next
+        if (next == "home") {
+            photo = null; result = ""; nextSteps = emptyList(); isMock = true
+            analysisId = ""; risk = "unknown"; turns = emptyList(); question = ""; questionKey = ""
+            guideSteps = emptyList(); guideNotice = ""; guideIndex = 0; guideFinished = false
+        }
+    }
     fun report(message: String) { error = message }
     fun prepare(uri: Uri, captured: File? = null) {
         if (page == "busy" || (captured != null && page != "camera")) { captured?.delete(); return }
@@ -88,6 +155,8 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val r = withContext(Dispatchers.IO) { api.analyze(bytes, key) }
+                analysisId = r.getString("analysis_id")
+                risk = r.getJSONObject("safety").getString("level")
                 isMock = r.getBoolean("is_mock")
                 val array = r.optJSONArray("safe_next_steps")
                 nextSteps = if (array == null) emptyList() else List(array.length()) { array.getString(it) }
@@ -108,7 +177,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) vm.go("camera")
         else permission.launch(Manifest.permission.CAMERA)
     }
-    BackHandler(enabled = vm.page != "home" && vm.page != "intro") { if (vm.page != "busy") vm.go("home") }
+    BackHandler(enabled = vm.page != "home" && vm.page != "intro") { if (vm.page != "busy") vm.go(if (vm.page == "chat" || vm.page == "guide") "result" else "home") }
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -123,7 +192,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                     when (vm.page) {
                         "intro" -> {
                             Spacer(Modifier.height(48.dp)); Text("هر چیزی را که نمی‌شناسی، نشان بده.", style = MaterialTheme.typography.headlineMedium)
-                            Text("نسخه آزمایشی ۰.۲.۰ — تحلیل اختیاری تصویر")
+                            Text("نسخه آزمایشی ۰.۳.۰ — دستیار و آموزش تعاملی")
                             MainButton("شروع", { vm.go("home") })
                         }
                         "home" -> {
@@ -151,8 +220,59 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                                 Text("گام‌های ایمن بعدی", style = MaterialTheme.typography.titleMedium)
                                 vm.nextSteps.forEachIndexed { index, step -> Text("${index + 1}. $step") }
                             }
+                            if (vm.risk == "high" || vm.risk == "emergency") {
+                                Text("راهنمای عملی مسدود است؛ اگر خطر فوری وجود دارد از محل خطر دور شوید و با خدمات اضطراری تماس بگیرید.", color = MaterialTheme.colorScheme.error)
+                            }
                             ResultAudio(vm.result + "\n" + vm.nextSteps.joinToString("\n"))
-                            MainButton("بازگشت به خانه", { vm.go("home") })
+                            MainButton("پرسش از دستیار", { vm.go("chat") })
+                            if (vm.guideBusy) CircularProgressIndicator()
+                            else if (vm.risk != "high" && vm.risk != "emergency") MainButton("آموزش تعاملی", vm::openGuide)
+                            OutlinedButton(onClick = { vm.go("home") }, enabled = !vm.guideBusy, modifier = Modifier.fillMaxWidth()) { Text("بازگشت به خانه") }
+                        }
+                        "chat" -> {
+                            Text("دستیار دستگاه", style = MaterialTheme.typography.headlineSmall)
+                            Text("پاسخ‌های محدود و قاعده‌محور؛ بدون آموزش عملی تأییدنشده.", style = MaterialTheme.typography.bodySmall)
+                            Text(vm.result, style = MaterialTheme.typography.bodyMedium)
+                            if (vm.turns.isEmpty()) {
+                                Text("از مدل، دکمه‌ها یا کد خطا بپرس.")
+                                listOf("مدل دستگاه چیست؟", "این دکمه چه کاربردی دارد؟", "معنی کد خطا چیست؟").forEach { sample ->
+                                    OutlinedButton(onClick = { vm.editQuestion(sample) }, enabled = !vm.chatBusy) { Text(sample) }
+                                }
+                            }
+                            vm.turns.forEach { (q, a) ->
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("شما: " + q, color = MaterialTheme.colorScheme.primary)
+                                        Text("دستیار: " + a)
+                                    }
+                                }
+                            }
+                            if (vm.turns.isNotEmpty()) key(vm.turns.size) { ResultAudio(vm.turns.last().second) }
+                            OutlinedTextField(value = vm.question, onValueChange = vm::editQuestion,
+                                label = { Text("پرسش تکمیلی") }, modifier = Modifier.fillMaxWidth(),
+                                enabled = !vm.chatBusy, maxLines = 4,
+                                supportingText = { Text(vm.question.length.toString() + "/500") })
+                            if (vm.chatBusy) CircularProgressIndicator()
+                            Button(onClick = vm::ask, enabled = !vm.chatBusy && vm.question.isNotBlank() && vm.turns.size < 20, modifier = Modifier.fillMaxWidth()) { Text("ارسال پرسش") }
+                            if (vm.turns.size >= 20) Text("سقف این گفت‌وگو به پایان رسید. در صورت خطر فوری از محل خطر دور شوید و با خدمات اضطراری تماس بگیرید.")
+                            OutlinedButton(onClick = { vm.go("result") }, enabled = !vm.chatBusy) { Text("بازگشت به نتیجه") }
+                        }
+                        "guide" -> {
+                            Text("آموزش تعاملی", style = MaterialTheme.typography.headlineSmall)
+                            Text(vm.guideNotice)
+                            if (vm.guideFinished) {
+                                Text("مرور راهنمای عمومی پایان یافت.")
+                                MainButton("بازگشت به نتیجه", { vm.go("result") })
+                                OutlinedButton(onClick = vm::previousGuide) { Text("مرور مرحله آخر") }
+                            } else if (vm.guideSteps.isNotEmpty()) {
+                                Text("مرحله " + (vm.guideIndex + 1) + " از " + vm.guideSteps.size)
+                                LinearProgressIndicator(progress = { (vm.guideIndex + 1).toFloat() / vm.guideSteps.size }, modifier = Modifier.fillMaxWidth())
+                                Card(Modifier.fillMaxWidth()) { Text(vm.guideSteps[vm.guideIndex], Modifier.padding(20.dp), style = MaterialTheme.typography.titleMedium) }
+                                key(vm.guideIndex) { ResultAudio(vm.guideSteps[vm.guideIndex]) }
+                                MainButton(if (vm.guideIndex == vm.guideSteps.lastIndex) "پایان مرور" else "مرحله بعد", vm::nextGuide)
+                                OutlinedButton(onClick = vm::previousGuide, enabled = vm.guideIndex > 0) { Text("مرحله قبل") }
+                            }
+                            if (!vm.guideFinished) OutlinedButton(onClick = { vm.go("result") }) { Text("بازگشت به نتیجه") }
                         }
                     }
                 }

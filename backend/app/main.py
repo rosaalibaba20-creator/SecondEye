@@ -1,4 +1,4 @@
-"""Local-only Alpha API. No external AI, no durable storage, no production auth."""
+"""Local-only Alpha API; optional vision and deterministic assistant."""
 from hashlib import sha256
 from io import BytesIO
 from threading import RLock
@@ -7,19 +7,21 @@ from typing import Literal
 from secrets import token_urlsafe
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from starlette.concurrency import run_in_threadpool
-from . import vision
+from . import vision, assistant
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PIXELS = 20_000_000
-app = FastAPI(title="Second Eye Alpha (local only)", version="0.2.0")
+app = FastAPI(title="Second Eye Alpha (local only)", version="0.3.0")
 lock = RLock()
 users = {}
 sessions = {}
 analyses = {}
 keys = {}
 inflight = set()
+conversations = {}
+MAX_TURNS = 20
 
 class Guest(BaseModel):
     access_token: str
@@ -42,7 +44,7 @@ def owner(auth):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status": "ok", "provider": vision.provider(), "version": "0.2.0"}
+    return {"status": "ok", "provider": vision.provider(), "version": "0.3.0"}
 
 @app.post("/api/v1/auth/guest", response_model=Guest, status_code=201)
 def guest():
@@ -122,6 +124,7 @@ async def create_analysis(image: UploadFile = File(...), session_id: UUID = Form
                 fail(503, "AI_UNAVAILABLE")
             with lock:
                 aid = str(uuid4())
+                conversations[aid] = {"locale": locale, "risk": result["safety"]["level"], "turns": [], "keys": {}}
                 analyses[aid] = (user, {"analysis_id": aid, "schema_version": 1,
                     "status": "completed", "result": result})
                 keys[key] = (fingerprint, aid)
@@ -140,3 +143,61 @@ def get_analysis(analysis_id: UUID, authorization: str = Header(default="")):
         if not row or row[0] != user:
             fail(404, "NOT_FOUND")
         return row[1]
+
+class Question(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=500)
+    request_id: UUID
+
+    @field_validator("text")
+    @classmethod
+    def nonblank(cls, value):
+        value=value.strip()
+        if not value:
+            raise ValueError("Empty question")
+        return value
+
+def owned_context(analysis_id, authorization):
+    user=owner(authorization)
+    aid=str(analysis_id)
+    row=analyses.get(aid)
+    if not row or row[0]!=user:
+        fail(404,"NOT_FOUND")
+    return row[1]["result"],conversations[aid]
+
+@app.get("/api/v1/analyses/{analysis_id}/messages")
+def list_messages(analysis_id: UUID, authorization: str = Header(default="")):
+    with lock:
+        _,ctx=owned_context(analysis_id,authorization)
+        return {"messages":list(ctx["turns"]),"risk":ctx["risk"]}
+
+@app.post("/api/v1/analyses/{analysis_id}/messages")
+def ask(analysis_id: UUID, question: Question, authorization: str = Header(default="")):
+    with lock:
+        result,ctx=owned_context(analysis_id,authorization)
+        key=str(question.request_id)
+        if key in ctx["keys"]:
+            prev=ctx["keys"][key]
+            if prev["question"]!=question.text:
+                fail(409,"IDEMPOTENCY_CONFLICT")
+            if ctx["risk"] in ("high","emergency"):
+                topic,answer=assistant.reply(result,question.text,ctx["locale"],ctx["risk"])
+                return {**prev,"topic":topic,"answer":answer,"risk":ctx["risk"]}
+            return prev
+        risk=assistant.risk_max(ctx["risk"],assistant.question_risk(question.text))
+        ctx["risk"]=risk
+        topic,answer=assistant.reply(result,question.text,ctx["locale"],risk)
+        reply={"request_id":key,"question":question.text,"answer":answer,"topic":topic,"risk":risk,"block_guide":True,"mode":"rules"}
+        if len(ctx["turns"])>=MAX_TURNS:
+            if risk in ("high","emergency"):
+                return reply
+            fail(429,"CHAT_LIMIT")
+        ctx["turns"].append(reply)
+        ctx["keys"][key]=reply
+        return reply
+
+@app.get("/api/v1/analyses/{analysis_id}/guide")
+def get_guide(analysis_id: UUID, authorization: str = Header(default="")):
+    with lock:
+        result,ctx=owned_context(analysis_id,authorization)
+        return assistant.guide(result,ctx["locale"],ctx["risk"])

@@ -34,11 +34,17 @@ class ApiClient {
             .addFormDataPart("image", "device.jpg", image.toRequestBody("image/jpeg".toMediaType())).build()
         try {
             val id = request("analyses", body, key).getString("analysis_id")
-            return request("analyses/$id").getJSONObject("result")
+            return request("analyses/$id").getJSONObject("result").apply { put("analysis_id", id) }
         } catch (e: ApiError) {
             if (e.code == 401 || e.code == 404) { token = null; session = null }
             throw e
         }
     }
+    @Synchronized fun ask(analysisId: String, question: String, requestId: String): JSONObject {
+        val body = JSONObject().put("text", question).put("request_id", requestId).toString()
+            .toRequestBody("application/json".toMediaType())
+        return request("analyses/$analysisId/messages", body)
+    }
+    @Synchronized fun guide(analysisId: String): JSONObject = request("analyses/$analysisId/guide")
     class ApiError(val code: Int): RuntimeException("HTTP $code")
 }
