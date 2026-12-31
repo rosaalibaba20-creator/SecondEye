@@ -1,4 +1,4 @@
-"""Opt-in vision for local Alpha only. No device operation instructions from AI."""
+"""Opt-in vision for closed Alpha. No device operation instructions from AI."""
 import base64
 import json
 import os
@@ -44,6 +44,14 @@ def reserve_call():
     monthly = int(os.getenv("AI_MAX_CALLS_MONTH", "50"))
     if daily < 1 or monthly < 1:
         raise CallLimit()
+    dsn=os.getenv("DATABASE_URL")
+    if dsn:
+        from .storage import reserve_ai
+        if not reserve_ai(dsn,day,daily,monthly):
+            raise CallLimit()
+        return
+    if os.getenv("APP_ENV")=="staging":
+        raise VisionError("Database required")
     with sqlite3.connect(path, timeout=5) as db:
         db.execute("CREATE TABLE IF NOT EXISTS calls (day TEXT PRIMARY KEY, n INTEGER NOT NULL)")
         db.execute("BEGIN IMMEDIATE")

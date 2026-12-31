@@ -1,0 +1,59 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: secondeye
+      POSTGRES_DB: secondeye
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U secondeye -d secondeye"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks: [private]
+  api:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      APP_ENV: staging
+      DATABASE_URL: postgresql://secondeye:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/secondeye
+      ALPHA_INVITE_CODE: ${ALPHA_INVITE_CODE:?set ALPHA_INVITE_CODE}
+      AI_PROVIDER: ${AI_PROVIDER:-mock}
+      AI_MODEL: ${AI_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AI_MAX_CALLS_DAY: ${AI_MAX_CALLS_DAY:-10}
+      AI_MAX_CALLS_MONTH: ${AI_MAX_CALLS_MONTH:-50}
+    command: ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000","--workers","1","--proxy-headers","--forwarded-allow-ips","172.30.99.2","--limit-concurrency","20","--no-access-log"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [private, edge]
+    # No published backend port.
+  proxy:
+    image: caddy:2.10.2
+    restart: unless-stopped
+    environment:
+      SECOND_EYE_DOMAIN: ${SECOND_EYE_DOMAIN:?set domain}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on: [api]
+    networks:
+      edge:
+        ipv4_address: 172.30.99.2
+networks:
+  private:
+    internal: true
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+volumes:
+  pgdata:
+  caddydata:
+  caddyconfig:

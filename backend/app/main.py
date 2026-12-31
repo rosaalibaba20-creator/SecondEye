@@ -1,27 +1,96 @@
 """Local-only Alpha API; optional vision and deterministic assistant."""
 from hashlib import sha256
 from io import BytesIO
-from threading import RLock
+import os
+import time
+import hmac
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 from typing import Literal
 from secrets import token_urlsafe
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, Request
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from starlette.concurrency import run_in_threadpool
 from . import vision, assistant, sources
+from .storage import State
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PIXELS = 20_000_000
-app = FastAPI(title="Second Eye Alpha (local only)", version="0.4.0")
-lock = RLock()
+
 users = {}
 sessions = {}
 analyses = {}
 keys = {}
-inflight = set()
+inflight = {}
+attempts = {}
+guest_windows = {}
 conversations = {}
 MAX_TURNS = 20
+state = State({name:globals()[name] for name in ("users","sessions","analyses","keys","inflight","conversations","attempts","guest_windows")})
+
+def staging():
+    return os.getenv("APP_ENV","local") == "staging"
+
+def check_config():
+    if os.getenv("APP_ENV","local") not in ("local","staging"):
+        raise RuntimeError("Unsupported APP_ENV")
+    if staging() and (not os.getenv("DATABASE_URL") or len(os.getenv("ALPHA_INVITE_CODE","")) < 32):
+        raise RuntimeError("Staging requires database and strong invite code")
+    if vision.provider() not in ("mock","openai"):
+        raise RuntimeError("Invalid AI provider")
+    if vision.provider()=="openai" and (not os.getenv("OPENAI_API_KEY") or not os.getenv("AI_MODEL")):
+        raise RuntimeError("AI configuration missing")
+
+@asynccontextmanager
+async def lifespan(app):
+    check_config()
+    with state.locked():
+        pass
+    yield
+
+app = FastAPI(title="Second Eye Alpha", version="0.5.0", lifespan=lifespan,
+              docs_url=None if staging() else "/docs",
+              redoc_url=None if staging() else "/redoc",
+              openapi_url=None if staging() else "/openapi.json")
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    from starlette.responses import JSONResponse
+    if staging() and request.url.scheme != "https":
+        return JSONResponse({"detail":{"code":"HTTPS_REQUIRED"}},status_code=400)
+    size=request.headers.get("content-length")
+    if size is not None:
+        try:
+            if int(size)>6*1024*1024 or int(size)<0:
+                return JSONResponse({"detail":{"code":"BODY_TOO_LARGE"}},status_code=413)
+        except ValueError:
+            return JSONResponse({"detail":{"code":"INVALID_LENGTH"}},status_code=400)
+    response=await call_next(request)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    return response
+
+def digest(token):
+    return sha256(token.encode()).hexdigest()
+
+def purge_expired():
+    now=time.time()
+    expired={v["id"] for v in users.values() if v["expires"]<=now}
+    for k in list(users):
+        if users[k]["id"] in expired:
+            del users[k]
+    for sid in list(sessions):
+        if sessions[sid] in expired: del sessions[sid]
+    for aid in list(analyses):
+        if analyses[aid][0] in expired:
+            del analyses[aid]
+            conversations.pop(aid,None)
+    for mapping in (keys,inflight,attempts):
+        for k in list(mapping):
+            if k.split(":",1)[0] in expired: del mapping[k]
+
 
 class Guest(BaseModel):
     access_token: str
@@ -36,28 +105,43 @@ def fail(status, code):
     raise HTTPException(status, detail={"code": code})
 
 def owner(auth):
-    with lock:
-        user = users.get(auth.removeprefix("Bearer ")) if auth.startswith("Bearer ") else None
+    with state.locked():
+        row = users.get(digest(auth[7:])) if auth.startswith("Bearer ") and len(auth)<256 else None
+        user = row["id"] if row and row["expires"]>time.time() else None
     if not user:
         fail(401, "UNAUTHORIZED")
     return user
 
 @app.get("/api/v1/health")
 def health():
-    return {"status": "ok", "provider": vision.provider(), "version": "0.4.0"}
+    return {"status": "ok", "provider": vision.provider(), "version": "0.5.0"}
 
 @app.post("/api/v1/auth/guest", response_model=Guest, status_code=201)
-def guest():
-    token = token_urlsafe(32)
-    with lock:
-        users[token] = str(uuid4())
+def guest(x_alpha_invite: str = Header(default="")):
+    if staging():
+        secret=os.getenv("ALPHA_INVITE_CODE","")
+        if len(secret)<32 or len(x_alpha_invite)>256 or not hmac.compare_digest(secret.encode(), x_alpha_invite.encode()):
+            fail(403,"INVITE_REQUIRED")
+    token=token_urlsafe(32)
+    with state.locked():
+        purge_expired()
+        if staging():
+            minute=str(int(time.time()//60))
+            count=guest_windows.get(minute,0)
+            if count>=10 or len(users)>=100:
+                fail(429,"GUEST_LIMIT")
+            guest_windows.clear()
+            guest_windows[minute]=count+1
+        users[digest(token)]={"id":str(uuid4()),"expires":time.time()+86400}
     return Guest(access_token=token)
 
 @app.post("/api/v1/sessions", status_code=201)
 def session(authorization: str = Header(default="")):
     user = owner(authorization)
     sid = str(uuid4())
-    with lock:
+    with state.locked():
+        if staging() and sum(v==user for v in sessions.values())>=10:
+            fail(429,"SESSION_LIMIT")
         sessions[sid] = user
     return {"session_id": sid}
 
@@ -80,7 +164,7 @@ async def create_analysis(image: UploadFile = File(...), session_id: UUID = Form
     try:
         user = owner(authorization)
         sid = str(session_id)
-        with lock:
+        with state.locked():
             if sessions.get(sid) != user:
                 fail(404, "NOT_FOUND")
         if image.content_type != "image/jpeg":
@@ -98,16 +182,26 @@ async def create_analysis(image: UploadFile = File(...), session_id: UUID = Form
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
             fail(422, "INVALID_IMAGE")
         fingerprint = sha256(data + f"|{sid}|{locale}|{intent}".encode()).hexdigest()
-        key = (user, str(idempotency_key))
-        with lock:
+        key = user + ":" + str(idempotency_key)
+        with state.locked():
             if key in keys:
                 previous, aid = keys[key]
                 if previous != fingerprint:
                     fail(409, "IDEMPOTENCY_CONFLICT")
                 return Accepted(analysis_id=aid, status="completed")
-            if key in inflight:
-                fail(409, "ANALYSIS_IN_PROGRESS")
-            inflight.add(key)
+            if key in inflight and time.time()-inflight[key]<300:
+                fail(409,"ANALYSIS_IN_PROGRESS")
+            if staging():
+                for stale in [k for k,v in inflight.items() if time.time()-v>=300]:
+                    inflight.pop(stale,None)
+                today=datetime.now(timezone.utc).date().isoformat()
+                bucket=user+":"+today
+                if attempts.get(bucket,0)>=5 or len(analyses)+len(inflight)>=500:
+                    fail(429,"ANALYSIS_LIMIT")
+                if any(k.startswith(user+":") and time.time()-v<300 for k,v in inflight.items()):
+                    fail(429,"ANALYSIS_IN_PROGRESS")
+                attempts[bucket]=attempts.get(bucket,0)+1
+            inflight[key]=time.time()
         try:
             mode = vision.provider()
             if mode == "mock":
@@ -122,7 +216,9 @@ async def create_analysis(image: UploadFile = File(...), session_id: UUID = Form
                     fail(503, "AI_UNAVAILABLE")
             else:
                 fail(503, "AI_UNAVAILABLE")
-            with lock:
+            with state.locked():
+                if not any(v["id"]==user and v["expires"]>time.time() for v in users.values()):
+                    fail(401,"UNAUTHORIZED")
                 aid = str(uuid4())
                 conversations[aid] = {"locale": locale, "risk": result["safety"]["level"], "turns": [], "keys": {}}
                 analyses[aid] = (user, {"analysis_id": aid, "schema_version": 1,
@@ -130,15 +226,15 @@ async def create_analysis(image: UploadFile = File(...), session_id: UUID = Form
                 keys[key] = (fingerprint, aid)
             return Accepted(analysis_id=aid, status="completed")
         finally:
-            with lock:
-                inflight.discard(key)
+            with state.locked():
+                inflight.pop(key,None)
     finally:
         await image.close()
 
 @app.get("/api/v1/analyses/{analysis_id}")
 def get_analysis(analysis_id: UUID, authorization: str = Header(default="")):
     user = owner(authorization)
-    with lock:
+    with state.locked():
         row = analyses.get(str(analysis_id))
         if not row or row[0] != user:
             fail(404, "NOT_FOUND")
@@ -167,13 +263,13 @@ def owned_context(analysis_id, authorization):
 
 @app.get("/api/v1/analyses/{analysis_id}/messages")
 def list_messages(analysis_id: UUID, authorization: str = Header(default="")):
-    with lock:
+    with state.locked():
         _,ctx=owned_context(analysis_id,authorization)
         return {"messages":list(ctx["turns"]),"risk":ctx["risk"]}
 
 @app.post("/api/v1/analyses/{analysis_id}/messages")
 def ask(analysis_id: UUID, question: Question, authorization: str = Header(default="")):
-    with lock:
+    with state.locked():
         result,ctx=owned_context(analysis_id,authorization)
         key=str(question.request_id)
         if key in ctx["keys"]:
@@ -198,7 +294,7 @@ def ask(analysis_id: UUID, question: Question, authorization: str = Header(defau
 
 @app.get("/api/v1/analyses/{analysis_id}/guide")
 def get_guide(analysis_id: UUID, authorization: str = Header(default="")):
-    with lock:
+    with state.locked():
         result,ctx=owned_context(analysis_id,authorization)
         return assistant.guide(result,ctx["locale"],ctx["risk"])
 

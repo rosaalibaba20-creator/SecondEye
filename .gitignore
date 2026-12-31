@@ -13,3 +13,8 @@ __pycache__/
 *.sqlite3-journal
 *.sqlite3-wal
 *.sqlite3-shm
+
+.env.staging
+
+.env.staging.*
+!.env.staging.example

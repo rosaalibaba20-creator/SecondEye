@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -155,6 +156,17 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
     }
     private var questionKey = ""
     private val api = ApiClient()
+    var serverUrl by mutableStateOf(BuildConfig.BASE_URL); private set
+    fun connect(url: String, invite: String) {
+        if (historyBusy || chatBusy || guideBusy || page != "home") return
+        error = null
+        try {
+            api.configure(url, invite)
+            serverUrl = url.trim()
+        } catch (e: Exception) {
+            error = "آدرس باید HTTPS و با پایان /api/v1/ باشد. HTTP فقط برای آزمایش محلی بدون دعوت‌نامه مجاز است."
+        }
+    }
     fun editQuestion(value: String) {
         if (!chatBusy && value.length <= 500 && question != value) {
             question = value; questionKey = UUID.randomUUID().toString()
@@ -252,7 +264,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                 savedAt = System.currentTimeMillis(); localOnly = false; helpful = null
                 saveCurrent()
                 page = "result"; photo = null
-            } catch (e: Exception) { page = "preview"; error = "ارتباط یا پردازش ناموفق بود. سرور محلی و آدرس را بررسی کن و دوباره تلاش کن." }
+            } catch (e: Exception) { page = "preview"; error = when ((e as? ApiClient.ApiError)?.code) { 403 -> "کد دعوت معتبر نیست."; 429 -> "سقف مصرف یا تعداد درخواست‌ها پر شده است."; 401 -> "نشست منقضی شده؛ دوباره تلاش کن."; else -> "ارتباط یا پردازش ناموفق بود. آدرس سرور را بررسی کن." } }
         }
     }
 }
@@ -282,7 +294,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                     when (vm.page) {
                         "intro" -> {
                             Spacer(Modifier.height(48.dp)); Text("هر چیزی را که نمی‌شناسی، نشان بده.", style = MaterialTheme.typography.headlineMedium)
-                            Text("نسخه آزمایشی ۰.۴.۰ — تاریخچه و منابع")
+                            Text("نسخه آزمایشی ۰.۵.۰ — اتصال آنلاین آزمایشی")
                             MainButton("شروع", { vm.go("home") })
                         }
                         "home" -> {
@@ -291,6 +303,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                             MainButton("باز کردن دوربین", openCamera)
                             OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.fillMaxWidth()) { Text("انتخاب از گالری") }
                             OutlinedButton(onClick = vm::openHistory, enabled = !vm.historyBusy, modifier = Modifier.fillMaxWidth()) { Text("تاریخچه دستگاه‌ها") }
+                            ServerSettings(vm.serverUrl, vm::connect)
                             Text("حالت آزمایشی: فقط از تصاویر غیرحساس استفاده کن. نتیجه متنی به صورت محلی ذخیره می‌شود و می‌توان آن را حذف کرد.")
                         }
                         "preview" -> {
@@ -299,7 +312,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                                 val image = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size).asImageBitmap() }
                                 Image(image, "پیش‌نمایش عکس دستگاه", Modifier.fillMaxWidth().height(260.dp), contentScale = ContentScale.Fit)
                             }
-                            Text("با تأیید، تصویر به سرور آزمایشی ارسال می‌شود و در حالت فعال AI ممکن است به OpenAI منتقل شود. فقط عکس غیرحساس ارسال کن.")
+                            Text("با تأیید، تصویر به سرور تنظیم‌شده ارسال می‌شود و در حالت فعال AI ممکن است به OpenAI منتقل شود. فقط عکس غیرحساس ارسال کن.")
                             MainButton("تأیید و ارسال", vm::analyze)
                             OutlinedButton(onClick = { vm.go("home") }) { Text("رد تصویر") }
                         }
@@ -493,4 +506,21 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         text = { Text("این عمل قابل بازگشت نیست و فقط اطلاعات روی همین گوشی را حذف می‌کند.") },
         confirmButton = { TextButton(onClick = { confirm = false; vm.removeHistory(selected) }) { Text("حذف") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("انصراف") } })
+}
+
+@Composable private fun ServerSettings(current: String, connect: (String,String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    var url by remember(current) { mutableStateOf(current) }
+    var code by remember { mutableStateOf("") }
+    Text("سرور: " + current, style = MaterialTheme.typography.bodySmall)
+    OutlinedButton(onClick = { expanded = !expanded }) { Text("تنظیم اتصال آنلاین") }
+    if (expanded) {
+        OutlinedTextField(value = url, onValueChange = { if (it.length <= 250) url = it },
+            label = { Text("آدرس HTTPS سرور") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = code, onValueChange = { if (it.length <= 256) code = it },
+            label = { Text("کد دعوت آزمایشی") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth())
+        Text("کد دعوت و آدرس تنظیم‌شده فقط در حافظه نشست می‌مانند. این دکمه اتصال را تنظیم می‌کند؛ آزمون شبکه هنگام ارسال عکس انجام می‌شود.", style = MaterialTheme.typography.bodySmall)
+        Button(onClick = { connect(url, code); code = "" }, modifier = Modifier.fillMaxWidth()) { Text("اعمال تنظیمات") }
+    }
 }
