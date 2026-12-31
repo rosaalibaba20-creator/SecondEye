@@ -8,15 +8,18 @@ from secrets import token_urlsafe
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from . import vision
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PIXELS = 20_000_000
-app = FastAPI(title="Second Eye Alpha (mock only)", version="0.1.0")
+app = FastAPI(title="Second Eye Alpha (local only)", version="0.2.0")
 lock = RLock()
 users = {}
 sessions = {}
 analyses = {}
 keys = {}
+inflight = set()
 
 class Guest(BaseModel):
     access_token: str
@@ -39,7 +42,7 @@ def owner(auth):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status": "ok", "provider": "mock", "version": "0.1.0"}
+    return {"status": "ok", "provider": vision.provider(), "version": "0.2.0"}
 
 @app.post("/api/v1/auth/guest", response_model=Guest, status_code=201)
 def guest():
@@ -99,12 +102,33 @@ async def create_analysis(image: UploadFile = File(...), session_id: UUID = Form
                 previous, aid = keys[key]
                 if previous != fingerprint:
                     fail(409, "IDEMPOTENCY_CONFLICT")
+                return Accepted(analysis_id=aid, status="completed")
+            if key in inflight:
+                fail(409, "ANALYSIS_IN_PROGRESS")
+            inflight.add(key)
+        try:
+            mode = vision.provider()
+            if mode == "mock":
+                result = mock_result(locale)
+            elif mode == "openai":
+                try:
+                    obs = await run_in_threadpool(vision.request_observation, data)
+                    result = vision.safe_result(obs, locale)
+                except vision.CallLimit:
+                    fail(429, "AI_CALL_LIMIT")
+                except (vision.VisionError, OSError, ValueError):
+                    fail(503, "AI_UNAVAILABLE")
             else:
+                fail(503, "AI_UNAVAILABLE")
+            with lock:
                 aid = str(uuid4())
                 analyses[aid] = (user, {"analysis_id": aid, "schema_version": 1,
-                    "status": "completed", "result": mock_result(locale)})
+                    "status": "completed", "result": result})
                 keys[key] = (fingerprint, aid)
-        return Accepted(analysis_id=aid, status="completed")
+            return Accepted(analysis_id=aid, status="completed")
+        finally:
+            with lock:
+                inflight.discard(key)
     finally:
         await image.close()
 

@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.BackHandler
@@ -62,9 +64,11 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
     var photo by mutableStateOf<ByteArray?>(null); private set
     var error by mutableStateOf<String?>(null); private set
     var result by mutableStateOf(""); private set
+    var isMock by mutableStateOf(true); private set
+    var nextSteps by mutableStateOf<List<String>>(emptyList()); private set
     private val api = ApiClient()
     private var key = ""
-    fun go(next: String) { error = null; page = next; if (next == "home") { photo = null; result = "" } }
+    fun go(next: String) { error = null; page = next; if (next == "home") { photo = null; result = ""; nextSteps = emptyList(); isMock = true } }
     fun report(message: String) { error = message }
     fun prepare(uri: Uri, captured: File? = null) {
         if (page == "busy" || (captured != null && page != "camera")) { captured?.delete(); return }
@@ -84,7 +88,9 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val r = withContext(Dispatchers.IO) { api.analyze(bytes, key) }
-                check(r.getBoolean("is_mock"))
+                isMock = r.getBoolean("is_mock")
+                val array = r.optJSONArray("safe_next_steps")
+                nextSteps = if (array == null) emptyList() else List(array.length()) { array.getString(it) }
                 result = r.getJSONObject("device").getString("display_name") + "\n\n" + r.getString("summary") + "\n\n" + r.getJSONObject("safety").getString("message")
                 page = "result"; photo = null
             } catch (e: Exception) { page = "preview"; error = "ارتباط یا پردازش ناموفق بود. سرور محلی و آدرس را بررسی کن و دوباره تلاش کن." }
@@ -117,7 +123,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                     when (vm.page) {
                         "intro" -> {
                             Spacer(Modifier.height(48.dp)); Text("هر چیزی را که نمی‌شناسی، نشان بده.", style = MaterialTheme.typography.headlineMedium)
-                            Text("نسخه آزمایشی ۰.۱.۰ — بدون تحلیل واقعی هوش مصنوعی")
+                            Text("نسخه آزمایشی ۰.۲.۰ — تحلیل اختیاری تصویر")
                             MainButton("شروع", { vm.go("home") })
                         }
                         "home" -> {
@@ -125,7 +131,7 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                             Text("از یک وسیله عکس بگیر یا تصویر را از گالری انتخاب کن.")
                             MainButton("باز کردن دوربین", openCamera)
                             OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, modifier = Modifier.fillMaxWidth()) { Text("انتخاب از گالری") }
-                            Text("حالت آزمایشی: فقط از تصاویر غیرحساس استفاده کن. نتیجه نمونه است.")
+                            Text("حالت آزمایشی: فقط از تصاویر غیرحساس استفاده کن. نتیجه ممکن است نمونه یا تحلیل تأییدنشده باشد.")
                         }
                         "preview" -> {
                             Text("آیا تصویر واضح است؟", style = MaterialTheme.typography.headlineSmall)
@@ -133,12 +139,21 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
                                 val image = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size).asImageBitmap() }
                                 Image(image, "پیش‌نمایش عکس دستگاه", Modifier.fillMaxWidth().height(260.dp), contentScale = ContentScale.Fit)
                             }
-                            Text("با تأیید، تصویر به سرور آزمایشی محلی ارسال می‌شود. این اتصال در Debug می‌تواند HTTP باشد.")
+                            Text("با تأیید، تصویر به سرور آزمایشی ارسال می‌شود و در حالت فعال AI ممکن است به OpenAI منتقل شود. فقط عکس غیرحساس ارسال کن.")
                             MainButton("تأیید و ارسال", vm::analyze)
                             OutlinedButton(onClick = { vm.go("home") }) { Text("رد تصویر") }
                         }
                         "busy" -> { CircularProgressIndicator(); Text("در حال آماده‌سازی یا ارسال تصویر…") }
-                        "result" -> { Text("نتیجه نمونه (Mock)", style = MaterialTheme.typography.headlineSmall); Text(vm.result); MainButton("بازگشت به خانه", { vm.go("home") }) }
+                        "result" -> {
+                            Text(if (vm.isMock) "نتیجه نمونه (Mock)" else "شناسایی احتمالی — تأیید نشده", style = MaterialTheme.typography.headlineSmall)
+                            Text(vm.result)
+                            if (vm.nextSteps.isNotEmpty()) {
+                                Text("گام‌های ایمن بعدی", style = MaterialTheme.typography.titleMedium)
+                                vm.nextSteps.forEachIndexed { index, step -> Text("${index + 1}. $step") }
+                            }
+                            ResultAudio(vm.result + "\n" + vm.nextSteps.joinToString("\n"))
+                            MainButton("بازگشت به خانه", { vm.go("home") })
+                        }
                     }
                 }
             }
@@ -185,4 +200,29 @@ class EyeViewModel(app: Application) : AndroidViewModel(app) {
             })
         }) { Text("ثبت عکس") }
     }
+}
+
+@Composable private fun ResultAudio(message: String) {
+    val context = LocalContext.current
+    var engine by remember { mutableStateOf<TextToSpeech?>(null) }
+    var initialized by remember { mutableStateOf(false) }
+    var available by remember { mutableStateOf(false) }
+    DisposableEffect(context) {
+        val tts = TextToSpeech(context.applicationContext) { status ->
+            initialized = status == TextToSpeech.SUCCESS
+        }
+        engine = tts
+        onDispose { tts.stop(); tts.shutdown() }
+    }
+    LaunchedEffect(initialized, engine) {
+        val tts = engine
+        if (initialized && tts != null) {
+            val status = tts.setLanguage(Locale.forLanguageTag("fa-IR"))
+            available = status >= TextToSpeech.LANG_AVAILABLE
+        }
+    }
+    if (available) {
+        OutlinedButton(onClick = { engine?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "second-eye-result") }) { Text("خواندن راهنما") }
+        OutlinedButton(onClick = { engine?.stop() }) { Text("توقف صدا") }
+    } else Text("اگر صدای فارسی روی دستگاه موجود نباشد، از متن راهنما استفاده کن.")
 }
